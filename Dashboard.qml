@@ -24,6 +24,9 @@ Item {
   property var manifest: null
 
   property bool opened: false
+  // "now" is the dashboard; "history" is the H page. Every open starts on
+  // "now": the question this overlay answers is about the present.
+  property string page: "now"
 
   // The one input. `null` until the file loads, and back to `null` if it
   // goes missing or fails to parse.
@@ -84,6 +87,7 @@ Item {
   // take the keyboard away from whatever you were typing into.
   function open(payloadJson) {
     root.opened = true
+    root.page = "now"
     root.nowMs = Date.now()
     statsFile.reload()
   }
@@ -209,6 +213,9 @@ Item {
           } else if (event.key === Qt.Key_R) {
             statsFile.reload()
             event.accepted = true
+          } else if (event.key === Qt.Key_H) {
+            root.page = (root.page === "history") ? "now" : "history"
+            event.accepted = true
           }
         }
       }
@@ -254,6 +261,7 @@ Item {
         // the most room and the most whitespace.
         ZoneCard {
           id: zoneOne
+          visible: root.page === "now"
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.top: parent.top
@@ -351,6 +359,7 @@ Item {
         // ------------------------------------------------- ZONES 2 AND 3
         Item {
           id: middle
+          visible: root.page === "now"
           anchors.left: parent.left
           anchors.right: parent.right
           anchors.top: zoneOne.bottom
@@ -453,6 +462,21 @@ Item {
           }
         }
 
+        // ------------------------------------------------------ HISTORY (H)
+        // Takes the place of zones 1-3; zone 4 (updated, staleness) stays.
+        HistoryPage {
+          visible: root.page === "history"
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.bottom: zoneFour.top
+          anchors.bottomMargin: content.gap
+          history: (root.stats && root.stats.history) ? root.stats.history : null
+          textColor: root.foreground
+          mutedColor: Color.muted
+          fontFamily: root.fontFamily
+        }
+
         // ----------------------------------------------------------- ZONE 4
         // The cost card. Small, muted, bottom. A high number here is bad.
         ZoneCard {
@@ -475,7 +499,20 @@ Item {
                   : ""
           }
 
+          // The page switch, said once, quietly.
           Text {
+            anchors.right: updatedLine.left
+            anchors.rightMargin: Style.spacing.lg
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            color: Util.alpha(Color.muted, 0.6)
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            text: root.page === "history" ? "H back" : "H history"
+          }
+
+          Text {
+            id: updatedLine
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             textFormat: Text.PlainText

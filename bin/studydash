@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 
 # ----------------------------------------------------------------- settings
 #
@@ -432,48 +432,64 @@ def build_course(progress, ref):
 
 # -------------------------------------------------------------------- hours
 
-def build_hours(sessions, ref):
-    """Four Monday-started weeks ending with the current (partial) one.
+def counted_sessions(sessions, quiet=False):
+    """The one rule for how much a session counts.
 
-    The buckets and the headline total are the same numbers, so the bars on
-    screen always add up to the average printed above them.
+    Every view of study time - the 4-week card, the history page, the course
+    split - goes through this, so they cannot disagree. Returns a list of
+    (start, end, counted_hours, real_hours, row): unparsable rows dropped,
+    shorter than SESSION_MIN_SECONDS dropped, longer than SESSION_CAP_HOURS
+    counted as the cap. `quiet` skips the warning a second caller would repeat.
     """
-    this_monday = ref - timedelta(days=ref.weekday())
-    starts = [this_monday - timedelta(days=7 * i) for i in (3, 2, 1, 0)]
-    buckets = {s: 0.0 for s in starts}
-    window_start = starts[0]
-
-    truncated = []
-    cap = timedelta(hours=SESSION_CAP_HOURS)
-
+    out = []
     for row in sessions:
         start = parse_dt(row.get("start"))
         end = parse_dt(row.get("end"))
         if start is None or end is None:
             continue
-        duration = end - start
-        if duration.total_seconds() <= 0:
-            warn("session ending %s is not after its start, skipped" % row.get("end"))
+        seconds = (end - start).total_seconds()
+        if seconds <= 0:
+            if not quiet:
+                warn("session ending %s is not after its start, skipped" % row.get("end"))
             continue
-        if duration.total_seconds() < SESSION_MIN_SECONDS:
+        if seconds < SESSION_MIN_SECONDS:
             continue
+        real = seconds / 3600.0
+        out.append((start, end, min(real, SESSION_CAP_HOURS), real, row))
+    return out
 
-        counted = duration
-        if duration > cap:
-            counted = cap
+
+def monday(day):
+    return day - timedelta(days=day.weekday())
+
+
+def build_hours(sessions, ref):
+    """Four Monday-started weeks ending with the current (partial) one.
+
+    The buckets and the headline total are the same numbers, so the bars on
+    screen always add up to the average printed above them. A session belongs
+    to the week its END falls in - the same rule build_history uses.
+    """
+    this_monday = monday(ref)
+    starts = [this_monday - timedelta(days=7 * i) for i in (3, 2, 1, 0)]
+    buckets = {s: 0.0 for s in starts}
+    window_start = starts[0]
+
+    truncated = []
+    for start, end, counted, real, row in counted_sessions(sessions):
+        if real > SESSION_CAP_HOURS:
             truncated.append({
                 "start": row.get("start"),
                 "end": row.get("end"),
-                "real_hours": round(duration.total_seconds() / 3600.0, 1),
+                "real_hours": round(real, 1),
                 "counted_hours": SESSION_CAP_HOURS,
             })
-
         day = end.date()
         if day < window_start or day > ref:
             continue
-        bucket = day - timedelta(days=day.weekday())
+        bucket = monday(day)
         if bucket in buckets:
-            buckets[bucket] += counted.total_seconds() / 3600.0
+            buckets[bucket] += counted
 
     weeks = [{"week_start": s.isoformat(), "hours": round(buckets[s], 1)} for s in starts]
     total = round(sum(buckets.values()), 1)
@@ -498,6 +514,142 @@ def build_hours(sessions, ref):
         "truncated_count": len(shown_truncated),
         "weeks": weeks,
     }, shown_truncated
+
+
+# ------------------------------------------------------------------ history
+
+def marker_time(row):
+    """When a course_start marker took effect, as an aware datetime.
+
+    New markers carry `at`. Older ones only have a date: they count from
+    local midnight, made timezone-aware the same way now() is, so comparing
+    them with session timestamps never mixes aware and naive values.
+    """
+    at = parse_dt(row.get("at"))
+    if at is not None:
+        return at if at.tzinfo is not None else at.astimezone()
+    d = parse_date(row.get("date"))
+    if d is None:
+        return None
+    return datetime.combine(d, time()).astimezone()
+
+
+def course_segments(progress):
+    """[(name, start, end)] - the courses the log has been through, in order.
+
+    start/end are aware datetimes, None meaning unbounded. Boundaries are the
+    course_start markers and nothing else. A segment is named by what the
+    NEXT marker says it replaced (`previous`), which is its name at the time
+    it ended, so a rename via --reconfigure shows up; failing that, by its own
+    marker; the time before the first marker with no `previous` is "earlier
+    course". The current segment always carries the current course name.
+    """
+    markers = []
+    for row in progress:
+        if "course_start" in row:
+            t = marker_time(row)
+            if t is not None:
+                markers.append((t, row))
+    if not markers:
+        return [(COURSE_NAME or "current course", None, None)]
+
+    def named(value, fallback):
+        value = str(value or "").strip()
+        return value or fallback
+
+    segments = [(named(markers[0][1].get("previous"), "earlier course"), None, markers[0][0])]
+    for i, (t, row) in enumerate(markers):
+        if i + 1 < len(markers):
+            nxt_t, nxt = markers[i + 1]
+            name = named(nxt.get("previous"), named(row.get("course_start"), "unnamed course"))
+            segments.append((name, t, nxt_t))
+        else:
+            name = COURSE_NAME or named(row.get("course_start"), "unnamed course")
+            segments.append((name, t, None))
+    return segments
+
+
+def build_history(sessions, progress, ref):
+    """Every week of study since the first session, and the split by course.
+
+    Weeks follow build_hours exactly (counted_sessions, bucketed by end date),
+    so the last four here are the 4-week card. Courses are split at the
+    course_start markers, each session going by its start time.
+    """
+    counted = [c for c in counted_sessions(sessions, quiet=True) if c[1].date() <= ref]
+    segments = course_segments(progress)
+    this_monday = monday(ref)
+
+    buckets = {}
+    for start, end, hours, real, row in counted:
+        wk = monday(end.date())
+        buckets[wk] = buckets.get(wk, 0.0) + hours
+
+    weeks = []
+    if counted:
+        wk = min(buckets)
+        boundary = {}
+        for name, seg_start, seg_end in segments:
+            if seg_start is not None:
+                boundary[monday(seg_start.date())] = name
+        while wk <= this_monday:
+            hours = round(buckets.get(wk, 0.0), 1)
+            week = {
+                "week_start": wk.isoformat(),
+                "hours": hours,
+                "on_target": hours >= TARGET_WEEKLY_HOURS,
+                "partial": wk == this_monday,
+            }
+            if wk in boundary:
+                week["course_start"] = boundary[wk]
+            weeks.append(week)
+            wk += timedelta(days=7)
+
+    full = [w for w in weeks if not w["partial"]]
+
+    def pick(w):
+        return {"week_start": w["week_start"], "hours": w["hours"]}
+
+    # Ties go to the most recent week: it is the one you can still remember.
+    best = max(full, key=lambda w: (w["hours"], w["week_start"])) if full else None
+    worst = (min(full, key=lambda w: (w["hours"], -parse_date(w["week_start"]).toordinal()))
+             if full else None)
+
+    courses = []
+    for i, (name, seg_start, seg_end) in enumerate(segments):
+        inside = [c for c in counted
+                  if (seg_start is None or c[0] >= seg_start)
+                  and (seg_end is None or c[0] < seg_end)]
+        current = i == len(segments) - 1
+        if seg_start is None and not inside and not current:
+            continue
+        if seg_start is not None:
+            first = seg_start.date()
+        elif inside:
+            first = min(c[0] for c in inside).date()
+        else:
+            first = None
+        # The last day inside the segment: the day of the instant before
+        # the next marker took effect.
+        last = (seg_end - timedelta(microseconds=1)).date() if seg_end is not None else ref
+        weeks_spanned = ((monday(last) - monday(first)).days // 7 + 1) if first else 0
+        courses.append({
+            "name": name,
+            "start": first.isoformat() if first else None,
+            "end": last.isoformat(),
+            "hours": round(sum(c[2] for c in inside), 1),
+            "weeks": weeks_spanned,
+        })
+
+    return {
+        "weeks": weeks,
+        "total_hours": round(sum(buckets.values()), 1),
+        "target_weekly": TARGET_WEEKLY_HOURS,
+        "best_week": pick(best) if best else None,
+        "worst_week": pick(worst) if worst else None,
+        "weeks_on_target": {"hit": sum(1 for w in full if w["on_target"]), "of": len(full)},
+        "courses": courses,
+    }
 
 
 # ----------------------------------------------------------------- revision
@@ -681,6 +833,7 @@ def collect():
         "hours": hours,
         "sessions": {"nudge_minutes": STUDY_NUDGE_MIN},
         "revision": build_revision(read_jsonl(ROOMS), ref),
+        "history": build_history(read_jsonl(SESSIONS), read_jsonl(PROGRESS), ref),
         "load": build_load(),
     }
     write_json_atomic(STATS, stats)
@@ -1170,6 +1323,42 @@ def cmd_status(_args):
 
 # --------------------------------------------------------------------- main
 
+def cmd_history(_args):
+    """Every week since the first session, and hours per course."""
+    stats, _ = collect()
+    h = stats["history"]
+    if not h["weeks"]:
+        print("history  no study sessions logged yet")
+    else:
+        top = max(w["hours"] for w in h["weeks"]) or 1.0
+        print("week of      hours")
+        for w in h["weeks"]:
+            bar = "#" * int(round(w["hours"] / top * 30))
+            note = []
+            if w["on_target"]:
+                note.append("on target")
+            if w["partial"]:
+                note.append("partial")
+            if w.get("course_start"):
+                note.append("starts " + w["course_start"])
+            print("%s  %5.1f  %-30s  %s" % (w["week_start"], w["hours"], bar, ", ".join(note)))
+        print("")
+        print("total    %.1fh" % h["total_hours"])
+        for label, key in (("best", "best_week"), ("worst", "worst_week")):
+            w = h[key]
+            print("%-8s %s" % (label, "-" if w is None
+                                else "week of %s · %.1fh" % (w["week_start"], w["hours"])))
+        t = h["weeks_on_target"]
+        print("on target  %d of %d full weeks (against the current %gh target)"
+              % (t["hit"], t["of"], h["target_weekly"]))
+    print("")
+    print("courses")
+    for c in h["courses"]:
+        print("  %-32s %s – %s  %5.1fh  %d wk"
+              % (c["name"], c["start"] or "-", c["end"], c["hours"], c["weeks"]))
+    return 0
+
+
 # -------------------------------------------------------------- setup
 
 PLUGIN_ID = "ra.studydash"
@@ -1543,12 +1732,18 @@ def cmd_course(args):
     if not os.path.exists(CONFIG):
         warn("not set up yet - run: studydash setup")
         return 1
+    # main() has applied the config, so this is still the course being left.
+    previous = COURSE_NAME
     opts["reconfigure"] = True
     rc = setup_config(opts)
     if rc:
         return rc
     apply_config(load_config())
-    append_jsonl(PROGRESS, {"date": today().isoformat(), "course_start": COURSE_NAME})
+    # `at` places the boundary inside the day, so a session from this
+    # morning stays with the course it was part of.
+    append_jsonl(PROGRESS, {"date": today().isoformat(),
+                            "at": now().replace(microsecond=0).isoformat(),
+                            "course_start": COURSE_NAME, "previous": previous})
     print("progress  new course: %s (earlier progress kept, not counted)" % COURSE_NAME)
     collect()
     return 0
@@ -1627,6 +1822,7 @@ USAGE = """usage: studydash <command>
   reward start|stop|toggle|status  [--topic NAME]   log a reward break
   collect                         rebuild stats.json
   status                          print everything the dashboard shows
+  history                         every week since the first session, by course
   uninstall                       undo setup; keeps your data and config
 """
 
@@ -1657,6 +1853,8 @@ def main(argv):
         return 0
     if cmd == "status":
         return cmd_status(args)
+    if cmd == "history":
+        return cmd_history(args)
     warn("unknown command: %s" % cmd)
     print(USAGE, end="", file=sys.stderr)
     return 2

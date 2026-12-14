@@ -70,7 +70,8 @@ If you'd rather not be asked questions, pass the answers as flags:
 | Start the next course | `studydash course new` (asks the setup questions; pace restarts at 0, old progress is kept in the log) |
 | Take a timed break | **SUPER+ALT+R**, or `studydash reward start --topic gaming` |
 | See everything in the terminal | `studydash status` |
-| Look at the dashboard | **SUPER+D** (Esc or Q closes it, R reloads it) |
+| See every week since you started, by course | `studydash history`, or **H** on the dashboard |
+| Look at the dashboard | **SUPER+D** (Esc or Q closes it, R reloads it, H switches to history and back) |
 
 A *topic* is whatever your course breaks into: a TryHackMe room, a module, a
 chapter.
@@ -102,6 +103,16 @@ chapter.
   untouched for 90 days is marked *cold* instead, with a count of them.
   `studydash review` is deliberately the only way to clear a review, and you
   should run it only after you've actually redone the work.
+- **History (H):** one bar for every Monday-start week since your first
+  session, with empty weeks shown as 0. The current week is drawn hollow
+  because it isn't finished. Best week, worst week and "weeks on target"
+  count full weeks only, and *on target* is measured against your **current**
+  weekly target, even for weeks from before you changed it. Hours per course
+  are split where `studydash course new` was run, by each session's start
+  time. If there are more weeks than fit across the screen, the oldest are
+  left off the view (the data is kept) and the page says how many it shows.
+  Sessions are counted by exactly the same rules as the 4-week card (the
+  1-minute minimum and the 4-hour cap), so the two always agree.
 - **Reward breaks:** these are tracked separately and never count as study.
   You get a reminder at 60 minutes, and a warning once a week's breaks pass
   2 hours.

@@ -13,7 +13,7 @@ import os
 import tempfile
 import unittest
 from unittest import mock
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "..", "bin", "studydash")
@@ -183,6 +183,132 @@ class Revision(Base):
         self.assertIsNone(self.m.resolve_room("nope", folded))
 
 
+def local(y, mo, d, h=0, mi=0):
+    """An ISO timestamp in this machine's zone, like the CLI writes."""
+    return datetime(y, mo, d, h, mi).astimezone().isoformat()
+
+
+def hours_on(day, hours, start_hour=10):
+    """A session of `hours` starting at start_hour on `day` (a date)."""
+    start = datetime(day.year, day.month, day.day, start_hour).astimezone()
+    return {"start": start.isoformat(), "end": (start + timedelta(hours=hours)).isoformat()}
+
+
+# Wednesday; this week starts Monday 2026-12-14.
+REF = date(2026, 12, 16)
+WEEK = [date(2026, 12, 14) - timedelta(days=7 * i) for i in range(8)]  # WEEK[0] is this week
+
+
+class History(Base):
+    def history(self, sessions, progress=(), ref=REF):
+        return self.m.build_history(list(sessions), list(progress), ref)
+
+    def by_week(self, out):
+        return {w["week_start"]: w for w in out["weeks"]}
+
+    def test_shared_helper_applies_min_and_cap(self):
+        rows = [hours_on(WEEK[1], 30 / 3600.0),  # 30 seconds
+                hours_on(WEEK[1], 6),             # capped
+                hours_on(WEEK[1], 1.5)]
+        counted = self.m.counted_sessions(rows)
+        self.assertEqual([round(c[2], 2) for c in counted], [4.0, 1.5])
+        self.assertEqual([round(c[3], 2) for c in counted], [6.0, 1.5])
+
+    def test_card_and_history_agree_on_the_last_four_weeks(self):
+        rows = [hours_on(WEEK[6], 2), hours_on(WEEK[3], 6), hours_on(WEEK[3], 30 / 3600.0),
+                hours_on(WEEK[2], 1.25), hours_on(WEEK[1], 3), hours_on(WEEK[0], 0.5)]
+        card, _ = self.m.build_hours(rows, REF)
+        hist = self.history(rows)
+        self.assertEqual(card["weeks"],
+                         [{"week_start": w["week_start"], "hours": w["hours"]}
+                          for w in hist["weeks"][-4:]])
+        self.assertEqual(hist["weeks"][-4]["hours"], 4.0)
+
+    def test_empty_weeks_are_zero_not_skipped(self):
+        out = self.history([hours_on(WEEK[3], 2), hours_on(WEEK[1], 2)])
+        self.assertEqual([w["hours"] for w in out["weeks"]], [2.0, 0.0, 2.0, 0.0])
+        self.assertEqual(out["weeks"][0]["week_start"], WEEK[3].isoformat())
+
+    def test_only_the_current_week_is_partial(self):
+        out = self.history([hours_on(WEEK[2], 1)])
+        self.assertEqual([w["partial"] for w in out["weeks"]], [False, False, True])
+
+    def test_best_and_worst_skip_the_partial_week(self):
+        rows = [hours_on(WEEK[4], 3), hours_on(WEEK[2], 3), hours_on(WEEK[1], 2),
+                hours_on(WEEK[0], 9)]  # WEEK[3] is empty
+        out = self.history(rows)
+        self.assertEqual(out["best_week"], {"week_start": WEEK[2].isoformat(), "hours": 3.0})
+        self.assertEqual(out["worst_week"], {"week_start": WEEK[3].isoformat(), "hours": 0.0})
+
+    def test_worst_tie_goes_to_the_most_recent(self):
+        out = self.history([hours_on(WEEK[4], 3), hours_on(WEEK[1], 3)])
+        self.assertEqual(out["worst_week"]["week_start"], WEEK[2].isoformat())
+
+    def test_on_target_counts_full_weeks_against_current_target(self):
+        rows = [hours_on(WEEK[3], 4), hours_on(WEEK[3], 1),   # 5.0: on
+                hours_on(WEEK[2], 4.9),                        # under
+                hours_on(WEEK[1], 4), hours_on(WEEK[1], 2),   # 6.0: on
+                hours_on(WEEK[0], 4), hours_on(WEEK[0], 4)]   # partial, not counted
+        out = self.history(rows)
+        self.assertEqual(out["weeks_on_target"], {"hit": 2, "of": 3})
+        self.m.TARGET_WEEKLY_HOURS = 6.0
+        self.assertEqual(self.history(rows)["weeks_on_target"], {"hit": 1, "of": 3})
+
+    def test_no_marker_is_all_the_current_course(self):
+        out = self.history([hours_on(WEEK[2], 2), hours_on(WEEK[0], 1)])
+        self.assertEqual(out["courses"], [{"name": "Test course", "start": WEEK[2].isoformat(),
+                                           "end": REF.isoformat(), "hours": 3.0, "weeks": 3}])
+
+    def test_marker_splits_by_session_start_time(self):
+        marker = {"date": "2026-12-14", "at": local(2026, 12, 14, 12),
+                  "course_start": "Test course", "previous": "Old course"}
+        rows = [hours_on(WEEK[1], 2), hours_on(WEEK[0], 1, start_hour=9),
+                hours_on(WEEK[0], 1.5, start_hour=13)]
+        out = self.history(rows, [{"date": "2026-12-01", "percent": 100}, marker])
+        self.assertEqual([(c["name"], c["hours"]) for c in out["courses"]],
+                         [("Old course", 3.0), ("Test course", 1.5)])
+        self.assertEqual(out["courses"][0]["end"], "2026-12-14")
+        self.assertEqual(out["courses"][1]["start"], "2026-12-14")
+        self.assertEqual(self.by_week(out)[WEEK[0].isoformat()]["course_start"], "Test course")
+
+    def test_old_marker_without_previous_or_at(self):
+        marker = {"date": "2026-12-14", "course_start": "Test course"}
+        boundary = self.m.marker_time(marker)
+        self.assertIsNotNone(boundary.tzinfo)
+        self.assertEqual(boundary, datetime(2026, 12, 14).astimezone())
+        rows = [{"start": local(2026, 12, 13, 23, 59), "end": local(2026, 12, 14, 0, 30)},
+                {"start": local(2026, 12, 14, 0, 1), "end": local(2026, 12, 14, 1, 1)}]
+        out = self.history(rows, [marker])
+        self.assertEqual([(c["name"], c["hours"]) for c in out["courses"]],
+                         [("earlier course", 0.5), ("Test course", 1.0)])
+        self.assertEqual(out["courses"][0]["end"], "2026-12-13")
+
+    def test_two_markers_make_three_courses(self):
+        progress = [{"date": "2026-11-30", "at": local(2026, 11, 30, 8),
+                     "course_start": "B", "previous": "A"},
+                    {"date": "2026-12-14", "at": local(2026, 12, 14, 8),
+                     "course_start": "C", "previous": "B renamed"}]
+        rows = [hours_on(WEEK[3], 1), hours_on(WEEK[1], 2), hours_on(WEEK[0], 4)]
+        out = self.history(rows, progress)
+        # B is named as it was when it ended; the current one by the config.
+        self.assertEqual([(c["name"], c["hours"]) for c in out["courses"]],
+                         [("A", 1.0), ("B renamed", 2.0), ("Test course", 4.0)])
+        # Nov 30 08:00 to Dec 14 08:00 touches the weeks of Nov 30, Dec 7 and Dec 14.
+        self.assertEqual(out["courses"][1]["weeks"], 3)
+        self.assertEqual((out["courses"][1]["start"], out["courses"][1]["end"]),
+                         ("2026-11-30", "2026-12-14"))
+
+    def test_no_sessions_at_all(self):
+        out = self.history([])
+        self.assertEqual(out["weeks"], [])
+        self.assertEqual(out["total_hours"], 0)
+        self.assertIsNone(out["best_week"])
+        self.assertIsNone(out["worst_week"])
+        self.assertEqual(out["weeks_on_target"], {"hit": 0, "of": 0})
+        self.assertEqual([c["name"] for c in out["courses"]], ["Test course"])
+        self.assertEqual(out["courses"][0]["hours"], 0)
+
+
 class Config(unittest.TestCase):
     def setUp(self):
         self.m = load()
@@ -332,6 +458,23 @@ class Commands(unittest.TestCase):
 
     def test_course_new_needs_setup_first(self):
         self.assertEqual(self.m.cmd_course(["new", "--yes"]), 1)
+
+    def test_course_new_records_previous_and_when(self):
+        self.config("Old course")
+        self.m.apply_config(self.m.load_config())  # as main() does
+        self.m.cmd_course(["new", "--course", "Jr PT", "--target", FUTURE.isoformat(), "--yes"])
+        marker = self.m.read_jsonl(self.m.PROGRESS)[-1]
+        self.assertEqual(marker["previous"], "Old course")
+        self.assertEqual(marker["course_start"], "Jr PT")
+        self.assertIsNotNone(self.m.parse_dt(marker["at"]).tzinfo)
+
+    def test_history_command_prints(self):
+        self.m.append_jsonl(self.m.SESSIONS, hours_on(date.today(), 1, start_hour=0))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.assertEqual(self.m.cmd_history([]), 0)
+        self.assertIn("courses", buf.getvalue())
+        self.assertIn("Test course", buf.getvalue())
 
 
 # A config a user has lived with: a trailing comment on a course line,

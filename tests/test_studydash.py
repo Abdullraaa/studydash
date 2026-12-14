@@ -5,7 +5,9 @@ The script has no .py suffix, so it is loaded by path. Nothing here touches
 ~/.local/state or ~/.config: every test passes data in, or uses a temp dir.
 """
 
+import contextlib
 import importlib.machinery
+import io
 import importlib.util
 import os
 import tempfile
@@ -57,9 +59,31 @@ class Course(Base):
         self.assertEqual(out["days_remaining"], -5)
         self.assertIsNone(out["percent_per_week_required"])
 
-    def test_finished_is_ahead_even_past_deadline(self):
+    def test_finished_is_done_even_past_deadline(self):
         rows = [{"date": "2026-12-10", "percent": 100}]
-        self.assertEqual(self.m.build_course(rows, date(2026, 12, 20))["status"], "ahead")
+        out = self.m.build_course(rows, date(2026, 12, 20))
+        self.assertEqual(out["status"], "done")
+        self.assertIsNone(out["percent_per_week_required"])
+
+    def test_new_course_ignores_everything_before_the_marker(self):
+        rows = [{"date": "2026-11-20", "percent": 90},
+                {"date": "2026-12-12", "percent": 100},
+                {"date": "2026-12-14", "course_start": "Test course"},
+                {"date": "2026-12-14", "percent": 2},
+                {"date": "2026-12-21", "percent": 6}]
+        self.m.TARGET_DATE = date(2027, 12, 1)
+        out = self.m.build_course(rows, date(2026, 12, 21))
+        self.assertEqual(out["percent"], 6)
+        # Against the old 100% this was around -20%/wk and "behind".
+        self.assertEqual(out["percent_per_week_actual"], 4.0)
+        self.assertEqual(out["status"], "ahead")
+
+    def test_fresh_course_has_no_progress(self):
+        rows = [{"date": "2026-12-12", "percent": 100},
+                {"date": "2026-12-14", "course_start": "Test course"}]
+        out = self.m.build_course(rows, date(2026, 12, 14))
+        self.assertEqual(out["percent"], 0)
+        self.assertEqual(out["status"], "unknown")
 
     def test_stale_progress_is_behind(self):
         rows = [{"date": "2026-10-01", "percent": 40}, {"date": "2026-11-01", "percent": 90}]
@@ -93,14 +117,33 @@ class Revision(Base):
     def test_first_review_is_due_after_completion(self):
         rows = [{"room": "A", "completed": "2026-11-01", "reviews": []}]
         due = self.m.build_revision(rows, date(2026, 11, 10))["due"]
-        self.assertEqual(due, [{"room": "A", "interval": "7d", "overdue_days": 2}])
+        self.assertEqual(due, [{"room": "A", "interval": "7d", "stage": 1, "stages": 3,
+                                "overdue_days": 2}])
 
     def test_late_review_pushes_the_next_one_out(self):
         # The 7d review was done 50 days late; the 30d one runs from it.
         rows = [{"room": "A", "completed": "2026-09-01", "reviews": ["2026-10-28"]}]
         self.assertEqual(self.m.build_revision(rows, date(2026, 11, 25))["due"], [])
         due = self.m.build_revision(rows, date(2026, 11, 30))["due"]
-        self.assertEqual(due, [{"room": "A", "interval": "30d", "overdue_days": 3}])
+        self.assertEqual(due, [{"room": "A", "interval": "30d", "stage": 2, "stages": 3,
+                                "overdue_days": 3}])
+
+    def test_due_topics_are_not_also_cold(self):
+        rows = [{"room": "A", "completed": "2026-06-01", "reviews": []}]
+        out = self.m.build_revision(rows, date(2026, 12, 1))
+        self.assertEqual(len(out["due"]), 1)
+        self.assertEqual(out["cold_topics"], [])
+
+    def test_cold_is_longest_untouched_first(self):
+        # All three reviews done, so nothing is due; only idleness remains.
+        rows = [{"room": "Z", "completed": "2026-01-01",
+                 "reviews": ["2026-01-08", "2026-02-07", "2026-05-08"]},
+                {"room": "A", "completed": "2026-01-01",
+                 "reviews": ["2026-01-08", "2026-02-07", "2026-06-08"]}]
+        out = self.m.build_revision(rows, date(2026, 12, 1))
+        self.assertEqual(out["due"], [])
+        self.assertEqual(out["cold_topics"], ["Z", "A"])
+        self.assertEqual(out["cold_count"], 2)
 
     def test_reviews_union_across_lines(self):
         rows = [{"room": "A", "completed": "2026-09-01", "reviews": []},
@@ -195,6 +238,76 @@ class Collect(unittest.TestCase):
         self.assertTrue(stats["configured"])
         self.assertEqual(stats["course"]["percent"], 0)
         self.assertEqual(stats["course"]["status"], "unknown")
+
+
+class Commands(unittest.TestCase):
+    """Commands that append to the logs, run against a temp dir."""
+
+    def setUp(self):
+        self.m = load()
+        self.dir = tempfile.TemporaryDirectory()
+        self.m.STATE = self.dir.name
+        for name, fname in (("PROGRESS", "progress.jsonl"), ("SESSIONS", "sessions.jsonl"),
+                            ("ROOMS", "rooms.jsonl"), ("STATS", "stats.json"),
+                            ("CONFIG", "config.toml")):
+            setattr(self.m, name, os.path.join(self.dir.name, fname))
+        self.m.TARGET_DATE = date(2030, 1, 1)
+        self.m.COURSE_NAME = "Test course"
+        self.out = contextlib.ExitStack()
+        self.out.enter_context(contextlib.redirect_stdout(io.StringIO()))
+        self.out.enter_context(contextlib.redirect_stderr(io.StringIO()))
+
+    def tearDown(self):
+        self.out.close()
+        self.dir.cleanup()
+
+    def rooms(self, *names):
+        for n in names:
+            self.m.append_jsonl(self.m.ROOMS, {"room": n, "completed": "2026-09-01",
+                                               "reviews": []})
+
+    def reviewed(self):
+        return {n: e["reviews"] for n, e in
+                self.m.fold_rooms(self.m.read_jsonl(self.m.ROOMS)).items()}
+
+    def config(self, name):
+        with open(self.m.CONFIG, "w") as fh:
+            fh.write(self.m.config_text(name, date(2030, 1, 1), 5))
+
+    def test_review_several_at_once(self):
+        self.rooms("Nmap: The Basics", "Hashing Basics", "Cryptography Basics")
+        self.assertEqual(self.m.cmd_review(["nmap,", "hashing,", "crypto"]), 0)
+        self.assertTrue(all(len(r) == 1 for r in self.reviewed().values()))
+
+    def test_review_with_a_bad_name_clears_nothing(self):
+        self.rooms("Nmap: The Basics", "Hashing Basics")
+        self.assertEqual(self.m.cmd_review(["nmap, nope"]), 1)
+        self.assertTrue(all(r == [] for r in self.reviewed().values()))
+
+    def test_single_review_with_spaces_still_works(self):
+        self.rooms("Nmap: The Basics")
+        self.assertEqual(self.m.cmd_review(["nmap:", "the", "basics"]), 0)
+        self.assertEqual(len(self.reviewed()["Nmap: The Basics"]), 1)
+
+    def test_course_new_writes_the_marker(self):
+        self.config("Old course")
+        rc = self.m.cmd_course(["new", "--course", "Jr PT", "--target", "2030-06-01", "--yes"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.m.read_jsonl(self.m.PROGRESS)[-1]["course_start"], "Jr PT")
+
+    def test_reconfigure_rename_keeps_history(self):
+        # The typo case: renaming must not start a new course.
+        self.config("Cyber Securty 101")
+        self.m.append_jsonl(self.m.PROGRESS, {"date": "2026-12-01", "percent": 80})
+        opts = self.m.parse_setup_opts(["--reconfigure", "--course", "Cyber Security 101",
+                                        "--target", "2030-06-01", "--yes"])
+        self.assertEqual(self.m.setup_config(opts), 0)
+        rows = self.m.read_jsonl(self.m.PROGRESS)
+        self.assertFalse(any("course_start" in r for r in rows))
+        self.assertEqual(len(self.m.current_course_rows(rows)), 1)
+
+    def test_course_new_needs_setup_first(self):
+        self.assertEqual(self.m.cmd_course(["new", "--yes"]), 1)
 
 
 if __name__ == "__main__":

@@ -331,7 +331,23 @@ def human_span(delta):
 
 # ------------------------------------------------------------------- course
 
+def current_course_rows(progress):
+    """The progress lines since the latest `course_start` marker.
+
+    `studydash course new` appends the marker; nothing else does. A course
+    boundary is therefore always explicit - renaming a course or fixing a
+    typo with `setup --reconfigure` never hides history. File order is time
+    order, because the log is append-only.
+    """
+    start = 0
+    for i, row in enumerate(progress):
+        if "course_start" in row:
+            start = i + 1
+    return [row for row in progress[start:] if "course_start" not in row]
+
+
 def build_course(progress, ref):
+    progress = current_course_rows(progress)
     entries = []
     for row in progress:
         d = parse_date(row.get("date"))
@@ -389,7 +405,10 @@ def build_course(progress, ref):
             out["percent_per_week_actual"] = round(actual, 1)
 
     if percent >= 100:
-        out["status"] = "ahead"
+        # Finished is its own state: "ahead" would keep claiming a pace that
+        # no longer exists. The card needs a new course, not praise.
+        out["status"] = "done"
+        out["percent_per_week_required"] = None
     elif days_remaining <= 0:
         # The target has come and gone short of 100%. There is no required
         # pace left to compare against, but that is a miss, not an unknown.
@@ -535,18 +554,28 @@ def build_revision(rooms, ref):
                 due.append({
                     "room": name,
                     "interval": "%dd" % interval,
+                    "stage": i + 1,
+                    "stages": len(REVIEW_INTERVALS),
                     "overdue_days": (ref - due_at).days,
                 })
             break
 
+        # A topic with a review already due is in that list; listing it as
+        # cold as well counts it twice. Cold is for topics with no review
+        # pending that have still gone untouched.
+        if due and due[-1]["room"] == name:
+            continue
         last_touch = max([completed] + reviews)
-        if (ref - last_touch).days >= COLD_TOPIC_DAYS:
-            cold.append(name)
+        idle = (ref - last_touch).days
+        if idle >= COLD_TOPIC_DAYS:
+            cold.append((idle, name))
 
     due.sort(key=lambda d: (-d["overdue_days"], d["room"]))
-    cold.sort()
+    # Longest untouched first: when the line is cut off, the worst survive.
+    cold = [name for idle, name in sorted(cold, key=lambda c: (-c[0], c[1]))]
 
-    return {"due": due, "due_count": len(due), "cold_topics": cold}
+    return {"due": due, "due_count": len(due), "cold_topics": cold,
+            "cold_count": len(cold), "cold_days": COLD_TOPIC_DAYS}
 
 
 # --------------------------------------------------------------------- load
@@ -997,27 +1026,41 @@ def resolve_room(query, folded):
 
 
 def cmd_review(args):
-    if not args:
-        warn("usage: studydash review <room>")
+    """Clear one review, or several separated by commas.
+
+    `studydash review nmap, hashing, crypto` is for working down a backlog.
+    Every name is resolved before anything is written, so one typo clears
+    nothing rather than half the list.
+    """
+    queries = [q.strip() for q in " ".join(args).split(",") if q.strip()]
+    if not queries:
+        warn("usage: studydash review <topic>[, <topic>...]")
         return 2
     folded = fold_rooms(read_jsonl(ROOMS))
-    name = resolve_room(" ".join(args), folded)
-    if name is None:
-        return 1
+    names = []
+    for q in queries:
+        name = resolve_room(q, folded)
+        if name is None:
+            if len(queries) > 1:
+                warn("nothing reviewed: fix that name and run it again")
+            return 1
+        if name not in names:
+            names.append(name)
 
-    entry = folded[name]
-    reviews = [d.isoformat() for d in entry["reviews"]]
     stamp = today().isoformat()
-    if stamp in reviews:
-        print("%s already reviewed today" % name)
-        return 0
-    reviews.append(stamp)
-    append_jsonl(ROOMS, {
-        "room": name,
-        "completed": entry["completed"].isoformat() if entry["completed"] else stamp,
-        "reviews": reviews,
-    })
-    print("reviewed %s (%d total)" % (name, len(reviews)))
+    for name in names:
+        entry = folded[name]
+        reviews = [d.isoformat() for d in entry["reviews"]]
+        if stamp in reviews:
+            print("%s already reviewed today" % name)
+            continue
+        reviews.append(stamp)
+        append_jsonl(ROOMS, {
+            "room": name,
+            "completed": entry["completed"].isoformat() if entry["completed"] else stamp,
+            "reviews": reviews,
+        })
+        print("reviewed %s (%d total)" % (name, len(reviews)))
     collect()
     return 0
 
@@ -1094,10 +1137,12 @@ def cmd_status(_args):
     else:
         print("review  %d due" % r["due_count"])
         for item in r["due"]:
-            when = ("%dd overdue" % item["overdue_days"]) if item["overdue_days"] else "due today"
-            print("        %-36s %-4s %s" % (item["room"], item["interval"], when))
+            when = ("%dd late" % item["overdue_days"]) if item["overdue_days"] else "due today"
+            print("        %-36s rev %d/%d  %s"
+                  % (item["room"], item["stage"], item["stages"], when))
     if r["cold_topics"]:
-        print("        cold %dd+: %s" % (COLD_TOPIC_DAYS, ", ".join(r["cold_topics"])))
+        print("        %d gone cold (%dd+, nothing due): %s"
+              % (r["cold_count"], COLD_TOPIC_DAYS, ", ".join(r["cold_topics"])))
 
     if l is not None:
         print("")
@@ -1350,6 +1395,33 @@ def parse_setup_opts(args):
     return opts
 
 
+def cmd_course(args):
+    """`studydash course new`: start the next course.
+
+    Asks the setup questions again, then appends a course_start marker so the
+    pace is measured from zero. The old course's lines stay in the log.
+    """
+    if not args or args[0] != "new":
+        warn("usage: studydash course new [--course NAME --target YYYY-MM-DD "
+             "--weekly-hours N] [--yes]")
+        return 2
+    opts = parse_setup_opts(args[1:])
+    if opts is None:
+        return 2
+    if not os.path.exists(CONFIG):
+        warn("not set up yet - run: studydash setup")
+        return 1
+    opts["reconfigure"] = True
+    rc = setup_config(opts)
+    if rc:
+        return rc
+    apply_config(load_config())
+    append_jsonl(PROGRESS, {"date": today().isoformat(), "course_start": COURSE_NAME})
+    print("progress  new course: %s (earlier progress kept, not counted)" % COURSE_NAME)
+    collect()
+    return 0
+
+
 def cmd_setup(args):
     """Idempotent: every step checks before it acts, so re-running is safe."""
     opts = parse_setup_opts(args)
@@ -1415,8 +1487,10 @@ USAGE = """usage: studydash <command>
                                   first-time setup; safe to re-run
   log <percent> [--topic NAME]... record course progress, and topics finished
                                   (a topic is a room, module, chapter...)
-  review <topic>                  clear one review - after redoing the work
+  review <topic>[, <topic>...]    clear reviews - after redoing the work
                                   (any unique, case-insensitive prefix)
+  course new [--course NAME --target YYYY-MM-DD --weekly-hours N] [--yes]
+                                  start the next course; pace restarts at 0
   session start|stop|toggle|status
   reward start|stop|toggle|status  [--topic NAME]   log a reward break
   collect                         rebuild stats.json
@@ -1439,6 +1513,8 @@ def main(argv):
         return cmd_log(args)
     if cmd == "review":
         return cmd_review(args)
+    if cmd == "course":
+        return cmd_course(args)
     if cmd == "session":
         return cmd_session(args)
     if cmd == "reward":

@@ -60,7 +60,7 @@ Item {
   // on purpose — a status we cannot compute must never render as a pass.
   function statusColor(status) {
     if (status === "behind") return Color.urgent
-    if (status === "ahead") return Color.accent
+    if (status === "ahead" || status === "done") return Color.accent
     if (status === "on_track") return root.foreground
     return Color.muted
   }
@@ -313,6 +313,9 @@ Item {
               font.pixelSize: Style.font.heading
               text: {
                 if (!root.courseData) return ""
+                // Finished: there is no pace left to compare.
+                if (root.courseData.status === "done")
+                  return "finished   ·   set the next course"
                 var required = root.num(root.courseData.percent_per_week_required)
                 var actual = root.num(root.courseData.percent_per_week_actual)
                 var head = (required === null ? "—" : required + "%/wk") + " needed"
@@ -332,6 +335,8 @@ Item {
               text: {
                 if (!root.courseData) return ""
                 var status = String(root.courseData.status || "unknown").replace("_", " ")
+                if (root.courseData.status === "done")
+                  return "studydash course new"
                 var days = root.courseData.days_since_last_progress
                 if (days === null || days === undefined)
                   return status + "   ·   no progress logged yet"
@@ -438,6 +443,7 @@ Item {
                 dueCount: root.revisionData ? Number(root.revisionData.due_count) : 0
                 coldTopics: (root.revisionData && root.revisionData.cold_topics)
                             ? root.revisionData.cold_topics : []
+                coldDays: root.revisionData ? Number(root.revisionData.cold_days || 90) : 90
                 textColor: root.foreground
                 mutedColor: Color.muted
                 overdueColor: Color.urgent

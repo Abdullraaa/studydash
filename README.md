@@ -66,6 +66,8 @@ If you'd rather not be asked questions, pass the answers as flags:
 | Record progress | `studydash log 42` (the course is now 42% done) |
 | …and mark topics finished | `studydash log 42 --topic "Nmap: The Basics" --topic "Hashing Basics"` |
 | Clear a review after redoing a topic | `studydash review nmap` (any unique start of the name works) |
+| …or several at once | `studydash review nmap, hashing, crypto` (nothing is cleared if any name is wrong) |
+| Start the next course | `studydash course new` (asks the setup questions; pace restarts at 0, old progress is kept in the log) |
 | Take a timed break | **SUPER+ALT+R**, or `studydash reward start --topic gaming` |
 | See everything in the terminal | `studydash status` |
 | Look at the dashboard | **SUPER+D** (Esc or Q closes it, R reloads it) |
@@ -84,6 +86,9 @@ chapter.
   - *behind* regardless of pace if you haven't logged progress for 10 days, or
     the target date has passed before you reached 100%
   - *unknown* when there's not yet enough data to measure a pace
+  - *done* once you log 100%. Run `studydash course new` to start the next
+    one. Only `course new` starts a course: `setup --reconfigure` can rename
+    a course or change its date without touching its history.
 - **Hours:** there's one bar for each of the last four Monday-start weeks.
   Sessions under a minute don't count, because they're almost always a
   mis-pressed key. Sessions over 4 hours count as 4 and are flagged on screen,
@@ -91,7 +96,9 @@ chapter.
   "still studying?" reminder.
 - **Reviews:** a finished topic is due for review 7 days after you finish it.
   The next review is due 30 days after that one, then 90 days after that. A
-  topic nobody has touched for 90 days is listed as *gone cold*.
+  topic with no review pending that nobody has touched for 90 days is
+  listed as *gone cold*, longest-untouched first. Due reviews show as
+  `rev 1/3` with how many days late they are.
   `studydash review` is deliberately the only way to clear a review, and you
   should run it only after you've actually redone the work.
 - **Reward breaks:** these are tracked separately and never count as study.

@@ -13,6 +13,7 @@ Item {
   property var due: []
   property int dueCount: 0
   property var coldTopics: []
+  property int coldDays: 90
   property color textColor: Color.foreground
   property color mutedColor: Color.muted
   property color overdueColor: Color.urgent
@@ -48,7 +49,11 @@ Item {
         Text {
           id: intervalLabel
           textFormat: Text.PlainText
-          text: String(parent.modelData.interval || "")
+          // Which review this is, not its interval: "7d" beside "71d
+          // overdue" read as two durations. The numbers come from Python.
+          text: parent.modelData.stage
+                ? "rev " + parent.modelData.stage + "/" + parent.modelData.stages
+                : String(parent.modelData.interval || "")
           color: root.mutedColor
           font.family: Style.font.family
           font.pixelSize: Style.font.title
@@ -60,7 +65,7 @@ Item {
           // 0 means due today, not "0 days late" — say so rather than
           // printing a number that reads like nothing is wrong.
           text: Number(parent.modelData.overdue_days) > 0
-                ? Number(parent.modelData.overdue_days) + "d overdue"
+                ? Number(parent.modelData.overdue_days) + "d late"
                 : "due today"
           color: Number(parent.modelData.overdue_days) > 0 ? root.overdueColor : root.mutedColor
           font.family: Style.font.family
@@ -91,7 +96,10 @@ Item {
     Text {
       visible: root.coldTopics.length > 0
       textFormat: Text.PlainText
-      text: "cold 90d+: " + root.coldTopics.join(", ")
+      // Count first: with many names the list is cut off, and the number
+      // is what must be seen. The list is sorted longest-untouched first.
+      text: root.coldTopics.length + " gone cold (" + root.coldDays + "d+): "
+            + root.coldTopics.join(", ")
       color: root.mutedColor
       font.family: Style.font.family
       font.pixelSize: Style.font.body

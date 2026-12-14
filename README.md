@@ -11,6 +11,8 @@ on a spaced schedule.
 - **Overlay (SUPER+D):** a full-screen panel showing your course %, the pace
   you need against the pace you're actually keeping, study hours over the last
   four weeks against your weekly target, and the reviews that are due.
+  Press **H** for the history page: every week since you started, split by
+  course.
 - **Session badge:** a small corner badge appears while a study session is
   running, so you can't forget one. Click it to stop the session.
 - **`studydash` CLI:** this does all the logging and all the maths. The overlay
@@ -43,7 +45,9 @@ by, and how many hours a week you're aiming for. It then:
 - prints a checklist
 
 You can safely run it again. To change your answers later, run
-`studydash setup --reconfigure`.
+`studydash setup --reconfigure`. That only changes the three `[course]` lines
+in your config and keeps everything else, comments included. Pressing Enter at
+a question keeps your current answer.
 
 ```bash
 # 3. Add keybinds: paste what setup printed into ~/.config/hypr/bindings.lua
@@ -133,7 +137,7 @@ that setup writes lists every other key, with its default, commented out.
 | `sessions.min_seconds` | `60` | shortest session that counts |
 | `sessions.nudge_minutes` | `180` | when the "still studying?" reminder fires |
 | `review.intervals` | `[7, 30, 90]` | days to each review, counted from the previous one |
-| `review.cold_days` | `90` | days untouched before a topic is "gone cold" |
+| `review.cold_days` | `90` | days untouched before a topic is "gone cold" (or a due review is marked *cold*) |
 | `rewards.session_warn_minutes` | `60` | break reminder |
 | `rewards.weekly_warn_minutes` | `120` | weekly break warning |
 | `load.scan_roots` | `[]` | folders of git repos. Setting any turns on a card showing how many repos you committed to this week (other work competing with study) |
@@ -143,13 +147,21 @@ If a value is invalid, the CLI warns about it and uses the default instead.
 Changes take effect at the next refresh, or run `studydash collect` to apply
 them now.
 
+`setup --reconfigure` and `course new` edit the file in place rather than
+rewriting it, and save the old version as `config.toml.bak.<number>` first.
+Only the three newest backups are kept. If the file can't be edited safely
+(for example, it isn't valid TOML), it is left exactly as it was and the
+command says why.
+
 ## Your data
 
 Everything lives in `~/.local/state/studydash/`. The logs (`sessions.jsonl`,
 `progress.jsonl`, `rooms.jsonl`, `rewards.json`) are plain JSON Lines files.
 studydash only ever appends to them; it never rewrites them. That means you
 can back them up, edit them by hand, or change a setting and have it apply to
-your whole history. `stats.json` is rebuilt from the logs on every refresh.
+your whole history. `progress.jsonl` also holds a line for each
+`studydash course new`, which is where one course ends and the next begins.
+`stats.json` is rebuilt from the logs on every refresh.
 
 ## Update and uninstall
 
@@ -165,6 +177,7 @@ omarchy plugin remove ra.studydash
 
 ```bash
 python3 -m unittest discover -s tests
+python3 -m py_compile bin/studydash
 omarchy plugin validate .
 qmllint -I /usr/share/omarchy/shell -I /usr/lib/qt6/qml *.qml
 ```

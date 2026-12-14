@@ -310,5 +310,145 @@ class Commands(unittest.TestCase):
         self.assertEqual(self.m.cmd_course(["new", "--yes"]), 1)
 
 
+# A config a user has lived with: a trailing comment on a course line,
+# non-default keys in other sections, and comments everywhere.
+LIVED_IN = '''\
+# my studydash config
+
+[course]
+name = "Cyber Security 101"   # first path
+target_date = 2026-12-31          # YYYY-MM-DD
+weekly_hours = 5           # hours
+
+[review]
+intervals = [3, 14, 60]
+# cold_days = 90
+
+[load]
+scan_roots = ["~/Work", "~/Projects"]
+'''
+
+COURSE_KEYS = ("name", "target_date", "weekly_hours")
+
+
+def without_course_values(text):
+    """Every line except the [course] value lines, for byte comparison."""
+    out, section = [], None
+    for line in text.splitlines(keepends=True):
+        s = line.strip()
+        if s.startswith("["):
+            section = s
+        if section == "[course]" and s.split("=")[0].strip() in COURSE_KEYS:
+            continue
+        out.append(line)
+    return "".join(out)
+
+
+class ConfigEdit(Commands):
+    """`course new` and `setup --reconfigure` change [course] and nothing else.
+
+    Every check runs through both entry points: they share setup_config, but
+    a later change could split them.
+    """
+
+    # Commands' own tests are not re-run here.
+    test_review_several_at_once = None
+    test_review_with_a_bad_name_clears_nothing = None
+    test_single_review_with_spaces_still_works = None
+    test_course_new_writes_the_marker = None
+    test_reconfigure_rename_keeps_history = None
+    test_course_new_needs_setup_first = None
+
+    def write(self, text):
+        with open(self.m.CONFIG, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def read(self):
+        with open(self.m.CONFIG, encoding="utf-8") as fh:
+            return fh.read()
+
+    def change(self, via, name="Jr Penetration Tester", weekly="7.5"):
+        flags = ["--course", name, "--target", "2030-06-01", "--weekly-hours", weekly, "--yes"]
+        if via == "course new":
+            return self.m.cmd_course(["new"] + flags)
+        return self.m.setup_config(self.m.parse_setup_opts(["--reconfigure"] + flags))
+
+    def course(self):
+        return self.m.load_config()
+
+    def each_way(self):
+        for via in ("course new", "reconfigure"):
+            with self.subTest(via=via):
+                yield via
+
+    def test_course_values_change(self):
+        for via in self.each_way():
+            self.write(LIVED_IN)
+            self.assertEqual(self.change(via), 0)
+            c = self.course()
+            self.assertEqual(c[("course", "name")], "Jr Penetration Tester")
+            self.assertEqual(c[("course", "target_date")], date(2030, 6, 1))
+            self.assertEqual(c[("course", "weekly_hours")], 7.5)
+
+    def test_everything_else_is_byte_for_byte(self):
+        for via in self.each_way():
+            self.write(LIVED_IN)
+            self.change(via)
+            after = self.read()
+            self.assertEqual(without_course_values(after), without_course_values(LIVED_IN))
+            # Trailing comments on the changed lines survive too.
+            self.assertIn('name = "Jr Penetration Tester"   # first path\n', after)
+            self.assertIn("weekly_hours = 7.5           # hours\n", after)
+            self.assertEqual(self.course()[("load", "scan_roots")],
+                             [os.path.expanduser("~/Work"), os.path.expanduser("~/Projects")])
+            self.assertEqual(self.course()[("review", "intervals")], [3, 14, 60])
+
+    def test_missing_weekly_hours_is_inserted(self):
+        text = LIVED_IN.replace("weekly_hours = 5           # hours\n", "")
+        for via in self.each_way():
+            self.write(text)
+            self.assertEqual(self.change(via), 0)
+            after = self.read()
+            self.assertEqual(self.course()[("course", "weekly_hours")], 7.5)
+            self.assertEqual(without_course_values(after), without_course_values(text))
+            # Inside [course], before the blank line that ends it.
+            self.assertIn("# YYYY-MM-DD\nweekly_hours = 7.5\n\n[review]", after)
+
+    def test_commented_weekly_hours_is_left_and_a_line_inserted(self):
+        text = LIVED_IN.replace("weekly_hours = 5           # hours\n", "# weekly_hours = 3\n")
+        for via in self.each_way():
+            self.write(text)
+            self.assertEqual(self.change(via), 0)
+            after = self.read()
+            self.assertIn("# weekly_hours = 3\nweekly_hours = 7.5\n", after)
+            self.assertEqual(self.course()[("course", "weekly_hours")], 7.5)
+
+    def test_name_with_quotes_and_backslash(self):
+        name = 'The "Real" C:\\ Course # 2'
+        for via in self.each_way():
+            self.write(LIVED_IN)
+            self.assertEqual(self.change(via, name=name), 0)
+            self.assertEqual(self.course()[("course", "name")], name)
+            # And a second change reads that awkward name back and replaces it.
+            self.assertEqual(self.change(via, name="Plain"), 0)
+            self.assertEqual(self.course()[("course", "name")], "Plain")
+            self.assertEqual(without_course_values(self.read()),
+                             without_course_values(LIVED_IN))
+
+    def test_missing_course_section_is_added(self):
+        text = "[load]\nscan_roots = [\"~/Work\"]\n"
+        for via in self.each_way():
+            self.write(text)
+            self.assertEqual(self.change(via), 0)
+            self.assertTrue(self.read().startswith(text))
+            self.assertEqual(self.course()[("course", "name")], "Jr Penetration Tester")
+
+    def test_a_backup_is_kept(self):
+        self.write(LIVED_IN)
+        self.change("course new")
+        backups = [f for f in os.listdir(self.dir.name) if f.startswith("config.toml.bak.")]
+        self.assertEqual(len(backups), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

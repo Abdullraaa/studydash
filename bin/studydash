@@ -1285,17 +1285,103 @@ def setup_config(opts):
     elif not (name and target):
         warn("non-interactive setup needs --course and --target")
         return 2
-    weekly = weekly or 5.0
 
     os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
-    if os.path.exists(CONFIG):
-        backup = "%s.bak.%d" % (CONFIG, int(now().timestamp()))
-        shutil.copy2(CONFIG, backup)
-        print("config    previous one saved as %s" % tilde(backup))
+    if not os.path.exists(CONFIG):
+        with open(CONFIG, "w", encoding="utf-8") as fh:
+            fh.write(config_text(name, target, weekly or 5.0))
+        print("config    wrote %s" % tilde(CONFIG))
+        return 0
+
+    # An existing file is edited, not replaced: changing course is routine
+    # (`course new`), and the rest of the file - scan_roots, review
+    # intervals, comments - is the user's, not the course's.
+    with open(CONFIG, encoding="utf-8") as fh:
+        old = fh.read()
+    new = set_course_values(old, name, target, weekly)
+    if new is None:
+        warn("could not edit %s in place; rewriting it from the template"
+             % tilde(CONFIG))
+        new = config_text(name, target, weekly or 5.0)
+    backup = "%s.bak.%d" % (CONFIG, int(now().timestamp()))
+    shutil.copy2(CONFIG, backup)
+    print("config    previous one saved as %s" % tilde(backup))
     with open(CONFIG, "w", encoding="utf-8") as fh:
-        fh.write(config_text(name, target, weekly))
-    print("config    wrote %s" % tilde(CONFIG))
+        fh.write(new)
+    print("config    updated [course] in %s" % tilde(CONFIG))
     return 0
+
+
+def set_course_values(text, name, target, weekly):
+    """`text` with [course] name, target_date and weekly_hours set.
+
+    Only those three lines change; every other byte is kept. A key that is
+    missing (or only present commented out) gets a line at the end of the
+    section, and a missing section is appended. `weekly` None leaves the
+    current weekly_hours alone. Returns None if the result does not read
+    back with exactly these values, so the caller never writes a broken file.
+    """
+    import re
+
+    values = [("name", json.dumps(name)), ("target_date", target.isoformat())]
+    if weekly is not None:
+        values.append(("weekly_hours", "%g" % weekly))
+
+    lines = text.splitlines(keepends=True)
+    header = re.compile(r"^\s*\[\s*course\s*\]\s*(#.*)?$")
+    any_header = re.compile(r"^\s*\[")
+    start = next((i for i, l in enumerate(lines) if header.match(l)), None)
+
+    if start is None:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        text += "\n[course]\n" + "".join("%s = %s\n" % kv for kv in values)
+    else:
+        end = next((i for i in range(start + 1, len(lines)) if any_header.match(lines[i])),
+                   len(lines))
+        missing = []
+        for key, value in values:
+            if key == "name":
+                # The old value is a string that may itself hold a '#', so
+                # match it as a string to find where a trailing comment starts.
+                pat = re.compile(r'^(\s*name\s*=\s*)("(?:[^"\\\n]|\\.)*"|\'[^\'\n]*\')(.*?)(\r?\n)?$')
+            else:
+                pat = re.compile(r"^(\s*%s\s*=\s*)([^#\r\n]*?)(\s*#.*?)?(\r?\n)?$" % key)
+            for i in range(start + 1, end):
+                m = pat.match(lines[i])
+                if m:
+                    lines[i] = m.group(1) + value + (m.group(3) or "") + (m.group(4) or "\n")
+                    break
+            else:
+                missing.append("%s = %s\n" % (key, value))
+        if missing:
+            # After the section's last non-blank line, so a blank line that
+            # separates it from the next section stays where it was.
+            at = end
+            while at > start + 1 and not lines[at - 1].strip():
+                at -= 1
+            if not lines[at - 1].endswith("\n"):
+                lines[at - 1] += "\n"
+            lines[at:at] = missing
+        text = "".join(lines)
+
+    try:
+        import tomllib
+        course = tomllib.loads(text).get("course", {})
+    except Exception:
+        return None
+    want = {"name": name, "target_date": target}
+    if weekly is not None:
+        want["weekly_hours"] = weekly
+    for key, value in want.items():
+        got = course.get(key)
+        if key == "target_date" and isinstance(got, str):
+            got = parse_date(got)
+        if key == "weekly_hours" and isinstance(got, (int, float)):
+            got = float(got)
+        if got != value:
+            return None
+    return text
 
 
 def setup_link(opts):

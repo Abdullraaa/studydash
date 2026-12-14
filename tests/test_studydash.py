@@ -12,6 +12,7 @@ import importlib.util
 import os
 import tempfile
 import unittest
+from unittest import mock
 from datetime import date, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -497,6 +498,42 @@ class ConfigEdit(Commands):
             self.write(text)
             self.assertNotEqual(self.change(via), 0)
             self.assertEqual(self.read(), text)
+
+    def test_interactive_weekly_prompt_defaults_to_current_value(self):
+        text = LIVED_IN.replace("weekly_hours = 5 ", "weekly_hours = 7.5")
+        for via in self.each_way():
+            self.write(text)
+            flags = ["--course", "Jr", "--target", LATER.isoformat()]
+            prompts = []
+
+            def answer(prompt):
+                prompts.append(prompt)
+                return ""  # Enter: keep the default
+
+            tty = mock.Mock()
+            tty.isatty.return_value = True
+            with mock.patch.object(self.m.sys, "stdin", tty), \
+                    mock.patch("builtins.input", answer):
+                if via == "course new":
+                    rc = self.m.cmd_course(["new"] + flags)
+                else:
+                    rc = self.m.setup_config(self.m.parse_setup_opts(["--reconfigure"] + flags))
+            self.assertEqual(rc, 0)
+            self.assertEqual(prompts, ["Study hours per week [7.5]: "])
+            self.assertEqual(self.course()[("course", "weekly_hours")], 7.5)
+
+    def test_only_the_three_newest_backups_are_kept(self):
+        self.write(LIVED_IN)
+        for stamp in (100, 200, 300, 400, 500):
+            open(self.m.CONFIG + ".bak.%d" % stamp, "w").close()
+        open(self.m.CONFIG + ".bak.notes", "w").close()
+        self.change("course new")
+        left = sorted(f for f in os.listdir(self.dir.name) if f.startswith("config.toml.bak."))
+        stamps = sorted(int(f.rsplit(".", 1)[1]) for f in left if f.rsplit(".", 1)[1].isdigit())
+        self.assertEqual(len(stamps), 3)
+        self.assertEqual(stamps[:2], [400, 500])  # the newest two old ones
+        self.assertGreater(stamps[2], 500)        # plus the one just made
+        self.assertIn("config.toml.bak.notes", left)
 
     def test_a_backup_is_kept(self):
         self.write(LIVED_IN)

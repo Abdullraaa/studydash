@@ -1293,7 +1293,11 @@ def setup_config(opts):
         print("A few questions to set up your course. Enter keeps the [default].")
         name = name or ask("Course name")
         target = target or ask("Target finish date (YYYY-MM-DD)", check=check_date)
-        weekly = weekly or ask("Study hours per week", "5", check_hours)
+        # Enter keeps what the config already says, not the built-in 5:
+        # `course new` and --reconfigure must not quietly reset it. Read from
+        # the file, because setup runs before main() applies the config.
+        current = load_config().get(("course", "weekly_hours"), 5.0)
+        weekly = weekly or ask("Study hours per week", "%g" % current, check_hours)
     elif not (name and target):
         warn("non-interactive setup needs --course and --target")
         return 2
@@ -1320,10 +1324,37 @@ def setup_config(opts):
     backup = "%s.bak.%d" % (CONFIG, int(now().timestamp()))
     shutil.copy2(CONFIG, backup)
     print("config    previous one saved as %s" % tilde(backup))
+    prune_backups()
     with open(CONFIG, "w", encoding="utf-8") as fh:
         fh.write(new)
     print("config    updated [course] in %s" % tilde(CONFIG))
     return 0
+
+
+def prune_backups(keep=3):
+    """Delete all but the `keep` newest config.toml.bak.<epoch> files.
+
+    Newest is by the number in the name, not mtime (copy2 keeps the original
+    file's mtime). Anything not named exactly that way is left alone.
+    Two backups made in the same second share a name, so the second
+    overwrites the first; accepted, not worth a fix.
+    """
+    folder, base = os.path.split(CONFIG)
+    prefix = base + ".bak."
+    found = []
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    for fname in names:
+        stamp = fname[len(prefix):]
+        if fname.startswith(prefix) and stamp.isdigit():
+            found.append((int(stamp), fname))
+    for _, fname in sorted(found, reverse=True)[keep:]:
+        try:
+            os.unlink(os.path.join(folder, fname))
+        except OSError as exc:
+            warn("could not remove old backup %s: %s" % (fname, exc))
 
 
 def set_course_values(text, name, target, weekly):

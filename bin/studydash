@@ -545,6 +545,8 @@ def build_revision(rooms, ref):
         # first, the last review for the rest - not from the completion. So a
         # 7d review done late pushes the 30d one out with it, instead of
         # leaving it already overdue the moment the late review is logged.
+        idle = (ref - max([completed] + reviews)).days
+        is_due = False
         for i, interval in enumerate(REVIEW_INTERVALS):
             if len(reviews) > i:
                 continue
@@ -557,16 +559,18 @@ def build_revision(rooms, ref):
                     "stage": i + 1,
                     "stages": len(REVIEW_INTERVALS),
                     "overdue_days": (ref - due_at).days,
+                    # Untouched so long it has gone cold while waiting. It
+                    # stays in this list (not cold_topics) and is flagged.
+                    "cold": idle >= COLD_TOPIC_DAYS,
                 })
+                is_due = True
             break
 
         # A topic with a review already due is in that list; listing it as
         # cold as well counts it twice. Cold is for topics with no review
         # pending that have still gone untouched.
-        if due and due[-1]["room"] == name:
+        if is_due:
             continue
-        last_touch = max([completed] + reviews)
-        idle = (ref - last_touch).days
         if idle >= COLD_TOPIC_DAYS:
             cold.append((idle, name))
 
@@ -575,7 +579,8 @@ def build_revision(rooms, ref):
     cold = [name for idle, name in sorted(cold, key=lambda c: (-c[0], c[1]))]
 
     return {"due": due, "due_count": len(due), "cold_topics": cold,
-            "cold_count": len(cold), "cold_days": COLD_TOPIC_DAYS}
+            "cold_count": len(cold), "cold_days": COLD_TOPIC_DAYS,
+            "cold_due_count": sum(1 for d in due if d["cold"])}
 
 
 # --------------------------------------------------------------------- load
@@ -1137,9 +1142,16 @@ def cmd_status(_args):
     else:
         print("review  %d due" % r["due_count"])
         for item in r["due"]:
-            when = ("%dd late" % item["overdue_days"]) if item["overdue_days"] else "due today"
+            if item.get("cold"):
+                when = "cold"
+            elif item["overdue_days"]:
+                when = "%dd late" % item["overdue_days"]
+            else:
+                when = "due today"
             print("        %-36s rev %d/%d  %s"
                   % (item["room"], item["stage"], item["stages"], when))
+    if r.get("cold_due_count"):
+        print("        %d due items untouched %dd+" % (r["cold_due_count"], COLD_TOPIC_DAYS))
     if r["cold_topics"]:
         print("        %d gone cold (%dd+, nothing due): %s"
               % (r["cold_count"], COLD_TOPIC_DAYS, ", ".join(r["cold_topics"])))
@@ -1298,11 +1310,13 @@ def setup_config(opts):
     # intervals, comments - is the user's, not the course's.
     with open(CONFIG, encoding="utf-8") as fh:
         old = fh.read()
-    new = set_course_values(old, name, target, weekly)
+    new, reason = set_course_values(old, name, target, weekly)
     if new is None:
-        warn("could not edit %s in place; rewriting it from the template"
-             % tilde(CONFIG))
-        new = config_text(name, target, weekly or 5.0)
+        # Never fall back to the template: that silently throws away every
+        # key the user set. Leave the file exactly as it was and say why.
+        warn("left %s unchanged: %s" % (tilde(CONFIG), reason))
+        warn("edit its [course] section by hand, then run: studydash collect")
+        return 1
     backup = "%s.bak.%d" % (CONFIG, int(now().timestamp()))
     shutil.copy2(CONFIG, backup)
     print("config    previous one saved as %s" % tilde(backup))
@@ -1318,8 +1332,9 @@ def set_course_values(text, name, target, weekly):
     Only those three lines change; every other byte is kept. A key that is
     missing (or only present commented out) gets a line at the end of the
     section, and a missing section is appended. `weekly` None leaves the
-    current weekly_hours alone. Returns None if the result does not read
-    back with exactly these values, so the caller never writes a broken file.
+    current weekly_hours alone. Returns (text, None), or (None, reason) if
+    the result does not read back with exactly these values, so the caller
+    never writes a broken file.
     """
     import re
 
@@ -1368,8 +1383,8 @@ def set_course_values(text, name, target, weekly):
     try:
         import tomllib
         course = tomllib.loads(text).get("course", {})
-    except Exception:
-        return None
+    except Exception as exc:
+        return None, "the edited file is not valid TOML (%s)" % exc
     want = {"name": name, "target_date": target}
     if weekly is not None:
         want["weekly_hours"] = weekly
@@ -1380,8 +1395,8 @@ def set_course_values(text, name, target, weekly):
         if key == "weekly_hours" and isinstance(got, (int, float)):
             got = float(got)
         if got != value:
-            return None
-    return text
+            return None, "course.%s reads back as %r, expected %r" % (key, got, value)
+    return text, None
 
 
 def setup_link(opts):

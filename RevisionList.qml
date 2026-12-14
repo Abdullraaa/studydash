@@ -14,6 +14,8 @@ Item {
   property int dueCount: 0
   property var coldTopics: []
   property int coldDays: 90
+  // Due items untouched for coldDays or more; decided in Python.
+  property int coldDueCount: 0
   property color textColor: Color.foreground
   property color mutedColor: Color.muted
   property color overdueColor: Color.urgent
@@ -64,10 +66,15 @@ Item {
           textFormat: Text.PlainText
           // 0 means due today, not "0 days late" — say so rather than
           // printing a number that reads like nothing is wrong.
-          text: Number(parent.modelData.overdue_days) > 0
-                ? Number(parent.modelData.overdue_days) + "d late"
-                : "due today"
-          color: Number(parent.modelData.overdue_days) > 0 ? root.overdueColor : root.mutedColor
+          // A due item gone cold says so: past coldDays the number of days
+          // late matters less than the fact that it has been forgotten.
+          text: parent.modelData.cold === true
+                ? "cold"
+                : Number(parent.modelData.overdue_days) > 0
+                  ? Number(parent.modelData.overdue_days) + "d late"
+                  : "due today"
+          color: (parent.modelData.cold === true || Number(parent.modelData.overdue_days) > 0)
+                 ? root.overdueColor : root.mutedColor
           font.family: Style.font.family
           font.pixelSize: Style.font.title
         }
@@ -78,6 +85,16 @@ Item {
       visible: root.hiddenCount > 0
       textFormat: Text.PlainText
       text: "+" + root.hiddenCount + " more due"
+      color: root.mutedColor
+      font.family: Style.font.family
+      font.pixelSize: Style.font.body
+    }
+
+    // Only three rows are shown, so the count is what carries the signal.
+    Text {
+      visible: root.coldDueCount > 0
+      textFormat: Text.PlainText
+      text: root.coldDueCount + " due items untouched " + root.coldDays + "d+"
       color: root.mutedColor
       font.family: Style.font.family
       font.pixelSize: Style.font.body

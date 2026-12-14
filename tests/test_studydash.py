@@ -12,10 +12,15 @@ import importlib.util
 import os
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "..", "bin", "studydash")
+
+# A target date that is always in the future: setup refuses past dates, so a
+# hardcoded year would make these tests fail once it arrives.
+FUTURE = date.today() + timedelta(days=365)
+LATER = FUTURE + timedelta(days=150)
 
 
 def load():
@@ -118,7 +123,7 @@ class Revision(Base):
         rows = [{"room": "A", "completed": "2026-11-01", "reviews": []}]
         due = self.m.build_revision(rows, date(2026, 11, 10))["due"]
         self.assertEqual(due, [{"room": "A", "interval": "7d", "stage": 1, "stages": 3,
-                                "overdue_days": 2}])
+                                "overdue_days": 2, "cold": False}])
 
     def test_late_review_pushes_the_next_one_out(self):
         # The 7d review was done 50 days late; the 30d one runs from it.
@@ -126,13 +131,31 @@ class Revision(Base):
         self.assertEqual(self.m.build_revision(rows, date(2026, 11, 25))["due"], [])
         due = self.m.build_revision(rows, date(2026, 11, 30))["due"]
         self.assertEqual(due, [{"room": "A", "interval": "30d", "stage": 2, "stages": 3,
-                                "overdue_days": 3}])
+                                "overdue_days": 3, "cold": False}])
 
     def test_due_topics_are_not_also_cold(self):
         rows = [{"room": "A", "completed": "2026-06-01", "reviews": []}]
         out = self.m.build_revision(rows, date(2026, 12, 1))
         self.assertEqual(len(out["due"]), 1)
         self.assertEqual(out["cold_topics"], [])
+
+    def test_due_item_untouched_past_cold_days_is_flagged(self):
+        rows = [{"room": "Old", "completed": "2026-06-01", "reviews": []},
+                {"room": "New", "completed": "2026-11-01", "reviews": []}]
+        out = self.m.build_revision(rows, date(2026, 12, 1))
+        flags = {d["room"]: d["cold"] for d in out["due"]}
+        self.assertEqual(flags, {"Old": True, "New": False})
+        self.assertEqual(out["cold_due_count"], 1)
+        self.assertEqual(out["cold_topics"], [])
+
+    def test_finished_and_idle_is_cold_not_cold_due(self):
+        rows = [{"room": "Z", "completed": "2026-01-01",
+                 "reviews": ["2026-01-08", "2026-02-07", "2026-05-08"]},
+                {"room": "D", "completed": "2026-06-01", "reviews": []}]
+        out = self.m.build_revision(rows, date(2026, 12, 1))
+        self.assertEqual(out["cold_topics"], ["Z"])
+        self.assertEqual(out["cold_due_count"], 1)
+        self.assertEqual({d["room"] for d in out["due"]} & set(out["cold_topics"]), set())
 
     def test_cold_is_longest_untouched_first(self):
         # All three reviews done, so nothing is due; only idleness remains.
@@ -251,7 +274,7 @@ class Commands(unittest.TestCase):
                             ("ROOMS", "rooms.jsonl"), ("STATS", "stats.json"),
                             ("CONFIG", "config.toml")):
             setattr(self.m, name, os.path.join(self.dir.name, fname))
-        self.m.TARGET_DATE = date(2030, 1, 1)
+        self.m.TARGET_DATE = FUTURE
         self.m.COURSE_NAME = "Test course"
         self.out = contextlib.ExitStack()
         self.out.enter_context(contextlib.redirect_stdout(io.StringIO()))
@@ -272,7 +295,7 @@ class Commands(unittest.TestCase):
 
     def config(self, name):
         with open(self.m.CONFIG, "w") as fh:
-            fh.write(self.m.config_text(name, date(2030, 1, 1), 5))
+            fh.write(self.m.config_text(name, FUTURE, 5))
 
     def test_review_several_at_once(self):
         self.rooms("Nmap: The Basics", "Hashing Basics", "Cryptography Basics")
@@ -291,7 +314,7 @@ class Commands(unittest.TestCase):
 
     def test_course_new_writes_the_marker(self):
         self.config("Old course")
-        rc = self.m.cmd_course(["new", "--course", "Jr PT", "--target", "2030-06-01", "--yes"])
+        rc = self.m.cmd_course(["new", "--course", "Jr PT", "--target", LATER.isoformat(), "--yes"])
         self.assertEqual(rc, 0)
         self.assertEqual(self.m.read_jsonl(self.m.PROGRESS)[-1]["course_start"], "Jr PT")
 
@@ -300,7 +323,7 @@ class Commands(unittest.TestCase):
         self.config("Cyber Securty 101")
         self.m.append_jsonl(self.m.PROGRESS, {"date": "2026-12-01", "percent": 80})
         opts = self.m.parse_setup_opts(["--reconfigure", "--course", "Cyber Security 101",
-                                        "--target", "2030-06-01", "--yes"])
+                                        "--target", LATER.isoformat(), "--yes"])
         self.assertEqual(self.m.setup_config(opts), 0)
         rows = self.m.read_jsonl(self.m.PROGRESS)
         self.assertFalse(any("course_start" in r for r in rows))
@@ -368,7 +391,7 @@ class ConfigEdit(Commands):
             return fh.read()
 
     def change(self, via, name="Jr Penetration Tester", weekly="7.5"):
-        flags = ["--course", name, "--target", "2030-06-01", "--weekly-hours", weekly, "--yes"]
+        flags = ["--course", name, "--target", LATER.isoformat(), "--weekly-hours", weekly, "--yes"]
         if via == "course new":
             return self.m.cmd_course(["new"] + flags)
         return self.m.setup_config(self.m.parse_setup_opts(["--reconfigure"] + flags))
@@ -387,7 +410,7 @@ class ConfigEdit(Commands):
             self.assertEqual(self.change(via), 0)
             c = self.course()
             self.assertEqual(c[("course", "name")], "Jr Penetration Tester")
-            self.assertEqual(c[("course", "target_date")], date(2030, 6, 1))
+            self.assertEqual(c[("course", "target_date")], LATER)
             self.assertEqual(c[("course", "weekly_hours")], 7.5)
 
     def test_everything_else_is_byte_for_byte(self):
@@ -442,6 +465,38 @@ class ConfigEdit(Commands):
             self.assertEqual(self.change(via), 0)
             self.assertTrue(self.read().startswith(text))
             self.assertEqual(self.course()[("course", "name")], "Jr Penetration Tester")
+
+    def test_failed_read_back_leaves_the_file_alone(self):
+        for via in self.each_way():
+            self.write(LIVED_IN)
+            before = os.listdir(self.dir.name)
+            real = self.m.set_course_values
+            self.m.set_course_values = lambda *a: (None, "forced failure")
+            try:
+                self.assertNotEqual(self.change(via), 0)
+            finally:
+                self.m.set_course_values = real
+            self.assertEqual(self.read(), LIVED_IN)
+            self.assertEqual(sorted(os.listdir(self.dir.name)), sorted(before))
+            # course new must not start a course whose config was not written.
+            self.assertFalse(any("course_start" in r
+                                 for r in self.m.read_jsonl(self.m.PROGRESS)))
+
+    def test_duplicate_course_table_is_refused(self):
+        text = LIVED_IN + '\n[course]\nname = "Again"\n'
+        new, reason = self.m.set_course_values(text, "X", LATER, 5.0)
+        self.assertIsNone(new)
+        self.assertIn("TOML", reason)
+
+    def test_dotted_course_key_outside_the_table_is_refused(self):
+        text = 'course.name = "Old"\n\n[load]\nscan_roots = ["~/Work"]\n'
+        new, reason = self.m.set_course_values(text, "X", LATER, 5.0)
+        self.assertIsNone(new)
+        self.assertTrue(reason)
+        for via in self.each_way():
+            self.write(text)
+            self.assertNotEqual(self.change(via), 0)
+            self.assertEqual(self.read(), text)
 
     def test_a_backup_is_kept(self):
         self.write(LIVED_IN)

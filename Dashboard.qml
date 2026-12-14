@@ -444,6 +444,7 @@ Item {
                 coldTopics: (root.revisionData && root.revisionData.cold_topics)
                             ? root.revisionData.cold_topics : []
                 coldDays: root.revisionData ? Number(root.revisionData.cold_days || 90) : 90
+                coldDueCount: root.revisionData ? Number(root.revisionData.cold_due_count || 0) : 0
                 textColor: root.foreground
                 mutedColor: Color.muted
                 overdueColor: Color.urgent

@@ -98,7 +98,8 @@ chapter.
   The next review is due 30 days after that one, then 90 days after that. A
   topic with no review pending that nobody has touched for 90 days is
   listed as *gone cold*, longest-untouched first. Due reviews show as
-  `rev 1/3` with how many days late they are.
+  `rev 1/3` with how many days late they are. A due review on a topic
+  untouched for 90 days is marked *cold* instead, with a count of them.
   `studydash review` is deliberately the only way to clear a review, and you
   should run it only after you've actually redone the work.
 - **Reward breaks:** these are tracked separately and never count as study.

@@ -107,10 +107,23 @@ Item {
 
         readonly property int gap: Style.spacing.sm
         readonly property int minBar: Style.space(14)
-        readonly property int fit: Math.max(1, Math.floor((width + gap) / (minBar + gap)))
+
+        // The target label lives in a gutter of its own, left of every bar,
+        // so no value label can ever land on it - wherever the line sits.
+        TextMetrics {
+          id: targetMetrics
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          text: root.targetWeekly.toFixed(0) + "h target"
+        }
+        readonly property real gutter: root.targetWeekly > 0
+                                       ? Math.ceil(targetMetrics.advanceWidth) + Style.spacing.md : 0
+        readonly property real plotWidth: Math.max(0, width - gutter)
+
+        readonly property int fit: Math.max(1, Math.floor((plotWidth + gap) / (minBar + gap)))
         readonly property var shown: root.allWeeks.slice(Math.max(0, root.allWeeks.length - fit))
         readonly property int hiddenCount: root.allWeeks.length - shown.length
-        readonly property real barW: (width - gap * Math.max(0, shown.length - 1))
+        readonly property real barW: (plotWidth - gap * Math.max(0, shown.length - 1))
                                      / Math.max(1, shown.length)
         // Label every k-th week, counted back from the newest, so labels
         // never collide however many weeks are on screen.
@@ -120,43 +133,49 @@ Item {
 
         readonly property int labelHeight: Style.font.caption + Style.spacing.sm
         readonly property real plotHeight: Math.max(Style.space(40), height - labelHeight)
+        // Above the tallest bar: its value, and "so far" if it is this week.
+        readonly property int valueLine: Style.font.caption + Style.spacing.xxs
+        readonly property real barArea: Math.max(Style.space(20), plotHeight - valueLine * 2)
 
-        // Room above the target line even in a quiet stretch.
         readonly property real scaleMax: {
           var top = root.targetWeekly
           for (var i = 0; i < shown.length; i++) {
             var h = Number(shown[i].hours)
             if (isFinite(h) && h > top) top = h
           }
-          return top > 0 ? top * 1.15 : 1
+          return top > 0 ? top : 1
         }
 
-        function barHeight(hours) {
+        readonly property real targetY: Math.round(plotHeight - (root.targetWeekly / scaleMax) * barArea)
+
+        // A partial week is always at least an outline, even at 0h: an
+        // invisible bar reads as a missing week, not an unfinished one.
+        function barHeight(hours, partial) {
           var h = Number(hours)
-          if (!isFinite(h) || h <= 0) return 0
-          return Math.max(Style.space(2), Math.round((h / scaleMax) * plotHeight))
+          var floor = partial ? Style.space(2) : 0
+          if (!isFinite(h) || h <= 0) return floor
+          return Math.max(Style.space(2), Math.round((h / scaleMax) * barArea))
         }
 
-        // Target line, behind the bars.
+        // Target line, behind the bars, starting where its label ends.
         Rectangle {
           visible: root.targetWeekly > 0
-          x: 0
-          width: bars.width
+          x: bars.gutter - Math.round(bars.gap / 2)
+          width: bars.width - x
           height: Math.max(1, Style.space(1))
           color: Util.alpha(root.mutedColor, 0.55)
-          y: Math.round(bars.plotHeight - (root.targetWeekly / bars.scaleMax) * bars.plotHeight)
+          y: bars.targetY
         }
 
         Text {
           visible: root.targetWeekly > 0
           textFormat: Text.PlainText
-          text: root.targetWeekly.toFixed(0) + "h target"
+          text: targetMetrics.text
           color: root.mutedColor
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
-          anchors.right: parent.right
-          y: Math.round(bars.plotHeight - (root.targetWeekly / bars.scaleMax) * bars.plotHeight)
-             - Style.font.caption - Style.spacing.xxs
+          x: 0
+          y: bars.targetY - Math.round(height / 2)
         }
 
         Repeater {
@@ -169,7 +188,7 @@ Item {
             readonly property bool partial: modelData.partial === true
             readonly property string courseStart: String(modelData.course_start || "")
 
-            x: index * (bars.barW + bars.gap)
+            x: bars.gutter + index * (bars.barW + bars.gap)
             width: bars.barW
             height: bars.height
 
@@ -180,23 +199,41 @@ Item {
               anchors.bottomMargin: bars.labelHeight
               anchors.left: parent.left
               anchors.right: parent.right
-              height: bars.barHeight(parent.modelData.hours)
+              height: bars.barHeight(parent.modelData.hours, parent.partial)
               radius: Style.cornerRadius
               color: parent.partial ? "transparent" : Util.alpha(root.textColor, 0.75)
               border.width: parent.partial ? Math.max(1, Style.space(1)) : 0
               border.color: Util.alpha(root.textColor, 0.6)
             }
 
+            // Every week shows its value, 0 included: an empty week is a
+            // fact to read, not a gap. This week adds "so far" under it.
             Text {
-              visible: bars.roomForValues && Number(parent.modelData.hours) > 0
+              visible: bars.roomForValues
               textFormat: Text.PlainText
-              text: Number(parent.modelData.hours).toFixed(1)
+              text: (Number(parent.modelData.hours) || 0).toFixed(1)
               color: root.mutedColor
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
               anchors.horizontalCenter: parent.horizontalCenter
               anchors.bottom: parent.bottom
-              anchors.bottomMargin: bars.labelHeight + bars.barHeight(parent.modelData.hours)
+              anchors.bottomMargin: bars.labelHeight
+                                    + bars.barHeight(parent.modelData.hours, parent.partial)
+                                    + Style.spacing.xxs
+                                    + (parent.partial ? bars.valueLine : 0)
+            }
+
+            Text {
+              visible: bars.roomForValues && parent.partial
+              textFormat: Text.PlainText
+              text: "so far"
+              color: Util.alpha(root.mutedColor, 0.7)
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              anchors.horizontalCenter: parent.horizontalCenter
+              anchors.bottom: parent.bottom
+              anchors.bottomMargin: bars.labelHeight
+                                    + bars.barHeight(parent.modelData.hours, true)
                                     + Style.spacing.xxs
             }
 

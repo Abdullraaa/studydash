@@ -267,10 +267,20 @@ Item {
               color: root.mutedColor
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
-              x: Style.spacing.xxs
               y: -(Style.font.caption + Style.spacing.xxs)
-              width: Math.max(0, bars.width - parent.x - Style.spacing.xxs)
               elide: Text.ElideRight
+
+              // Right of the mark when the name fits there; otherwise left
+              // of it, ending at the mark, so a course starting in the newest
+              // week is not cut off at the card's edge. Elided only if it
+              // fits neither side.
+              readonly property real mark: -Math.round(bars.gap / 2)
+              readonly property real roomRight: bars.width - parent.x - mark - Style.spacing.xxs * 2
+              readonly property real roomLeft: parent.x + mark - Style.spacing.xxs * 2
+              readonly property bool onLeft: implicitWidth > roomRight && roomLeft > roomRight
+              width: Math.max(0, Math.min(implicitWidth, onLeft ? roomLeft : roomRight))
+              x: onLeft ? mark - Style.spacing.xxs - width : mark + Style.spacing.xxs * 2
+              horizontalAlignment: onLeft ? Text.AlignRight : Text.AlignLeft
             }
           }
         }
